@@ -1,0 +1,9 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "&": true,
+        "/^python -m py_compile evaluation_and_export\\.py$/": {
+            "approve": true,
+            "matchCommandLine": true
+        }
+    }
+}

@@ -1,0 +1,4 @@
+thesis_env/
+exported_models/
+*.txt
+data/
