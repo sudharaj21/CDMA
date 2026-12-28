@@ -3,27 +3,56 @@ import glob
 import time
 import torch
 import torch.nn as nn
-from typing import List
+from typing import List, Optional, Sequence
 
 from monai.transforms import (
     Compose, LoadImaged, EnsureChannelFirstd, Orientationd,
-    Spacingd, ScaleIntensityRanged, Resized, EnsureTyped
+    Spacingd, ScaleIntensityRanged, CropForegroundd, ResizeWithPadOrCropd, EnsureTyped
 )
 
 # Import GPU utility and Supernet from Steps 1 & 2
 from load_bioclip_1 import get_gpu_device, load_and_inflate_bioclip_backbone
-from supernet_assembling_2 import RealBioCLIP2MedSAM2Supernet
+from supernet_assembling_2 import RealBioCLIP2MedSAM2Supernet, Adapter3D
+from pipeline_config import DATA_DIR, PIXDIM, HU_MIN, HU_MAX, ROI_SIZE
+
+# SynFlow only needs the tensor geometry; a shallower depth keeps the FP32
+# forward/backward within 4 GB.
+SYNFLOW_ROI = (ROI_SIZE[0], ROI_SIZE[1], 16)
 
 
 class SynFlowEvaluator:
     """
     GPU-accelerated SynFlow Zero-Cost Proxy Evaluator for the GTX 1650 Ti.
     Ranks candidate sub-network topologies (adapter_mask + decoder_depth)
-    in milliseconds without training updates.
+    without training updates.
     """
     def __init__(self, supernet: nn.Module, device: torch.device):
-        self.supernet = supernet.to(device)
+        # SynFlow multiplies |weights| through ~30 layers; as in the reference
+        # implementation the scoring copy runs in float64 to avoid overflow/NaN.
+        # NOTE: the supernet passed in is converted in-place and is meant for scoring only.
+        self.supernet = supernet.to(device=device, dtype=torch.float64)
         self.device = device
+
+    @torch.no_grad()
+    def _proxy_init(self) -> dict:
+        """
+        Adapters are zero-initialised (identity residual) for training, which makes
+        their SynFlow saliency exactly zero (|theta * grad| = 0). For scoring only,
+        temporarily give zero-initialised up-projections a default Kaiming init.
+        """
+        saved = {}
+        for name, module in self.supernet.named_modules():
+            if isinstance(module, Adapter3D) and not module.up_proj.weight.any():
+                saved[name] = (module.up_proj.weight.clone(), module.up_proj.bias.clone())
+                module.up_proj.reset_parameters()
+        return saved
+
+    @torch.no_grad()
+    def _restore_proxy_init(self, saved: dict):
+        modules = dict(self.supernet.named_modules())
+        for name, (w, b) in saved.items():
+            modules[name].up_proj.weight.copy_(w)
+            modules[name].up_proj.bias.copy_(b)
 
     @torch.no_grad()
     def _linearize_weights(self) -> dict:
@@ -57,42 +86,37 @@ class SynFlowEvaluator:
         self.supernet.eval()
         self.supernet.zero_grad(set_to_none=True)
 
-        # 1. Linearize trainable weights to positive magnitudes
+        # 1. Proxy-initialise zero adapters, then linearize trainable weights to positive magnitudes
+        saved = self._proxy_init()
         signs = self._linearize_weights()
 
         try:
             # 2. Construct all-ones input matching the real 3D scan tensor geometry
-            input_ones = torch.ones_like(
-                real_3d_batch,
-                dtype=torch.float32,
-                device=self.device,
-                requires_grad=False
-            )
+            input_ones = torch.ones_like(real_3d_batch, dtype=torch.float64, device=self.device)
 
-            # 3. Forward pass in FP32 to prevent product overflow across layers
-            logits = self.supernet(
-                x_3d=input_ones,
-                adapter_mask=adapter_mask,
-                decoder_depth=decoder_depth
-            )
-
-            # 4. SynFlow objective: sum of output logits
-            loss = torch.sum(logits)
-
-            # 5. Backward pass to compute synaptic saliency gradients
-            loss.backward()
+            # 3. Forward pass in FP64 to prevent product overflow across layers
+            with torch.enable_grad():
+                logits = self.supernet(
+                    x_3d=input_ones,
+                    adapter_mask=adapter_mask,
+                    decoder_depth=decoder_depth
+                )
+                # 4. SynFlow objective: sum of output logits
+                loss = torch.sum(logits)
+                # 5. Backward pass to compute synaptic saliency gradients
+                loss.backward()
 
             # 6. Aggregate SynFlow score: sum(|theta * dL/dtheta|)
             synflow_score = 0.0
             with torch.no_grad():
                 for name, param in self.supernet.named_parameters():
                     if param.requires_grad and param.grad is not None:
-                        metric = torch.sum(torch.abs(param.data * param.grad))
-                        synflow_score += metric.item()
+                        synflow_score += torch.sum(torch.abs(param.data * param.grad)).item()
 
         finally:
-            # 7. Always restore original signs and free gradients/VRAM
+            # 7. Always restore original weights and free gradients/VRAM
             self._restore_weights(signs)
+            self._restore_proxy_init(saved)
             self.supernet.zero_grad(set_to_none=True)
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -101,14 +125,18 @@ class SynFlowEvaluator:
 
 
 def load_real_calibration_scan(
-    data_dir: str = "./data/Task09_Spleen",
-    device: torch.device = torch.device("cpu")
+    data_dir: str = DATA_DIR,
+    device: torch.device = torch.device("cpu"),
+    roi_size: Sequence[int] = SYNFLOW_ROI
 ) -> torch.Tensor:
     """
-    Loads an actual 3D NIfTI CT volume from Task09_Spleen and formats it to
-    [1, 3, 8, 224, 224] on the GTX 1650 Ti for zero-cost proxy calibration.
+    Loads an actual 3D NIfTI CT volume from Task09_Spleen, preprocesses it exactly
+    like the training pipeline and crops it to a [1, 1, H, W, D] patch.
     """
-    nii_files = sorted(glob.glob(os.path.join(data_dir, "**", "imagesTr", "*.nii.gz"), recursive=True))
+    nii_files = sorted(
+        f for f in glob.glob(os.path.join(data_dir, "**", "imagesTr", "*.nii.gz"), recursive=True)
+        if not os.path.basename(f).startswith("._")
+    )
     if not nii_files:
         raise FileNotFoundError(
             f"No NIfTI scans found under {data_dir}. Run Step 5 once or verify Task09_Spleen path."
@@ -121,15 +149,15 @@ def load_real_calibration_scan(
         LoadImaged(keys=["image"]),
         EnsureChannelFirstd(keys=["image"]),
         Orientationd(keys=["image"], axcodes="RAS"),
-        Spacingd(keys=["image"], pixdim=(1.5, 1.5, 2.0), mode="bilinear"),
-        ScaleIntensityRanged(keys=["image"], a_min=-57, a_max=164, b_min=0.0, b_max=1.0, clip=True),
-        Resized(keys=["image"], spatial_size=(8, 224, 224), mode="trilinear"),
-        EnsureTyped(keys=["image"])
+        Spacingd(keys=["image"], pixdim=PIXDIM, mode="bilinear"),
+        ScaleIntensityRanged(keys=["image"], a_min=HU_MIN, a_max=HU_MAX, b_min=0.0, b_max=1.0, clip=True),
+        CropForegroundd(keys=["image"], source_key="image", allow_smaller=True),
+        ResizeWithPadOrCropd(keys=["image"], spatial_size=roi_size),
+        EnsureTyped(keys=["image"], track_meta=False)
     ])
 
-    sample = transforms({"image": sample_path})["image"]  # [1, 8, 224, 224]
-    scan_3d = sample.unsqueeze(0).repeat(1, 3, 1, 1, 1).to(device)  # [1, 3, 8, 224, 224]
-    return scan_3d
+    sample = transforms({"image": sample_path})["image"]  # [1, H, W, D]
+    return sample.unsqueeze(0).float().to(device)  # [1, 1, H, W, D]
 
 
 # ==========================================
@@ -148,8 +176,8 @@ if __name__ == "__main__":
     supernet = RealBioCLIP2MedSAM2Supernet(visual_backbone=bioclip_visual)
     evaluator = SynFlowEvaluator(supernet, device)
 
-    # 3. Load real 3D Spleen CT scan tensor [1, 3, 8, 224, 224]
-    real_3d_volume = load_real_calibration_scan(data_dir="./data/Task09_Spleen", device=device)
+    # 3. Load real 3D Spleen CT patch [1, 1, H, W, D]
+    real_3d_volume = load_real_calibration_scan(data_dir=DATA_DIR, device=device)
 
     # 4. Benchmark two candidate chromosomes on GTX 1650 Ti
     candidate_dense = {

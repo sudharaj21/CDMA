@@ -11,6 +11,7 @@ from typing import List, Dict, Tuple
 from load_bioclip_1 import get_gpu_device, load_and_inflate_bioclip_backbone
 from supernet_assembling_2 import RealBioCLIP2MedSAM2Supernet
 from synflow_evaluator_3 import SynFlowEvaluator, load_real_calibration_scan
+from pipeline_config import DATA_DIR, NAS_RESULTS_PATH
 
 
 class EvolutionaryNAS:
@@ -39,12 +40,12 @@ class EvolutionaryNAS:
 
         # Precompute exact trainable parameter counts per module for fast fitness penalties
         supernet = self.evaluator.supernet
-        self.base_trainable_params = sum(
-            p.numel() for p in supernet.visual_backbone.conv1.parameters() if p.requires_grad
-        ) + sum(
-            p.numel() for p in supernet.decoder.in_proj.parameters() if p.requires_grad
-        ) + sum(
-            p.numel() for p in supernet.decoder.up_blocks.parameters() if p.requires_grad
+        count = lambda m: sum(p.numel() for p in m.parameters() if p.requires_grad)
+        # Everything trainable that is not searched (patch embed, CNN branch, skips, up-path)
+        self.base_trainable_params = (
+            count(supernet)
+            - count(supernet.adapters)
+            - count(supernet.decoder.decoder_layers)
         )
         self.params_per_adapter = sum(
             p.numel() for p in supernet.adapters[0].parameters() if p.requires_grad
@@ -105,7 +106,7 @@ class EvolutionaryNAS:
     def search(
         self,
         real_3d_batch: torch.Tensor,
-        save_path: str = "./exported_models/nas_search_results.json"
+        save_path: str = NAS_RESULTS_PATH
     ) -> Tuple[Dict, float, List[Dict]]:
         """
         Executes the evolutionary search loop on the GTX 1650 Ti using real CT
@@ -233,7 +234,7 @@ if __name__ == "__main__":
     evaluator = SynFlowEvaluator(supernet, device)
 
     # 2. Load real 3D Spleen CT volume from Task09_Spleen
-    real_3d_scan_batch = load_real_calibration_scan(data_dir="./data/Task09_Spleen", device=device)
+    real_3d_scan_batch = load_real_calibration_scan(data_dir=DATA_DIR, device=device)
 
     # 3. Run Evolutionary NAS (10 candidates x 8 generations = 80 architectures evaluated)
     nas_engine = EvolutionaryNAS(
@@ -248,7 +249,7 @@ if __name__ == "__main__":
 
     best_chrom, best_fit, _ = nas_engine.search(
         real_3d_batch=real_3d_scan_batch,
-        save_path="./exported_models/nas_search_results.json"
+        save_path=NAS_RESULTS_PATH
     )
 
     vram_used_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2) if device.type == "cuda" else 0.0

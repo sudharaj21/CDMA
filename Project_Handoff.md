@@ -55,3 +55,36 @@ The existing `evaluation_results.txt` reports Dice `0.0096`, HD95 `147.6605 mm`,
 - The evaluation report and exported weights may come from a different source revision or run, since the current evaluation script appears inconsistent with the current data-pipeline API.
 - No TorchScript file is present in the exported directory, even though the script attempts to create one.
 
+
+## Performance overhaul (current source)
+
+The pipeline was reworked because the previous run scored Dice 0.0096. Root causes and fixes:
+
+| Problem in previous version | Fix |
+|---|---|
+| MONAI tensors are `[C, X, Y, Z]` (depth last) but the model treated axis X as depth | Models take MONAI layout `[B, 1, H, W, D]` and permute internally; all ROI tuples are `(H, W, D)` |
+| Train crops `(32,160,160)` and whole validation volumes were resized to `(8,224,224)`; train and val scales differed and metrics used distorted volumes | Train on random native-resolution patches (1.5×1.5×2.0 mm, default `(160,160,32)`); validate and evaluate full volumes with sliding-window inference |
+| 2D-pretrained ViT attended over 1,569 mixed 3D tokens; no CLIP normalisation | ViT runs **per slice** (in-distribution 2D sequences, interpolated pos-embeds, CLIP mean/std); `Adapter3D` mixes slices with depthwise 3D convs (MA-SAM style) |
+| Decoder upsampled 16× from ViT tokens with no skip connections | Hybrid UNETR-style decoder: searchable transformer bottleneck (SDPA, 3D conv positional encoding) + ViT skips from blocks 3/6/9 + lightweight CNN detail branch at 1, 1/2, 1/4, 1/8 resolution |
+| Zero-initialised adapters always had SynFlow saliency 0, so NAS just picked the minimum adapter count; FP32 SynFlow overflowed to NaN | Scoring-only Kaiming init for zero adapters; SynFlow runs in float64 (as in the reference implementation) |
+| Evaluation never loaded the checkpoint, used a non-existent import and a hard-coded architecture | Step 6 rebuilds the architecture stored in the checkpoint, loads it, inverts predictions to the original image space, keeps the largest connected component, reports Dice and HD95 in mm per case |
+
+GPU usage (GTX 1650 Ti, 4 GB): FP16 AMP, gradient checkpointing of the frozen ViT blocks and bottleneck layers, memory-efficient SDPA attention, cuDNN benchmark, RAM-cached dataset with thread workers (no Windows process spawning). The default configuration is estimated to peak at about 2.5 GB of VRAM. If you run out of memory, use `--num-samples 1` or `--roi 160 160 16`.
+
+Checkpoints now store only trainable weights (~30–60 MB). The frozen BioCLIP weights are reloaded from the hub. Old checkpoints are **not** compatible with the new architecture.
+
+### Environment
+
+Tested with Python 3.11–3.13, `torch==2.6` (CUDA build for the GPU: `pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124`), `monai>=1.4`, `open_clip_torch`, `nibabel`, `scipy`, and `scikit-image` (needed for largest-connected-component post-processing). Very new torch builds are incompatible with MONAI 1.6 (`torch.jit.interface` was removed).
+
+### How to run (from the `CDMA` folder)
+
+```
+python ea_nas_loop_4.py                      # re-run NAS (SynFlow now scores adapters)
+python monai_datapipeline_5.py               # 300 epochs; add --resume to continue after interruption
+python evaluation_and_export_6.py            # metrics -> exported_models/evaluation_results.txt
+```
+
+Paths are resolved relative to the scripts (`pipeline_config.py`): data in `data/Task09_Spleen`, outputs in `exported_models/` (including `training_log.csv`). The 41 labelled cases are split 33 train / 8 held-out (MONAI `DecathlonDataset`, `val_frac=0.2`, `seed=0`).
+
+For reference, published MSD-Spleen Dice scores are roughly 0.95–0.97 (MONAI 3D U-Net tutorial ~0.95, UNETR / Swin-UNETR ~0.96, nnU-Net ~0.97).
