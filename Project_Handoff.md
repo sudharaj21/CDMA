@@ -75,7 +75,7 @@ Checkpoints now store only trainable weights (~30–60 MB). The frozen BioCLIP w
 
 ### Environment
 
-Tested with Python 3.11–3.13, `torch==2.6` (CUDA build for the GPU: `pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124`), `monai>=1.4`, `open_clip_torch`, `nibabel`, `scipy`, and `scikit-image` (needed for largest-connected-component post-processing). Very new torch builds are incompatible with MONAI 1.6 (`torch.jit.interface` was removed).
+Tested with Python 3.11–3.13, `torch==2.6` (CUDA build for the GPU: `pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124`), `monai==1.5.2` (MONAI 1.6+ requires torch>=2.8), `open_clip_torch==4.3.0`, `nibabel`, `scipy`, and `scikit-image` (needed for largest-connected-component post-processing). Very new torch builds are incompatible with MONAI 1.6 (`torch.jit.interface` was removed).
 
 ### How to run (from the `CDMA` folder)
 
